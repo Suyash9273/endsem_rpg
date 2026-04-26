@@ -1,38 +1,13 @@
 import * as Phaser from 'phaser';
 import { useGameStore } from '../store/useGameStore';
-import { Howl } from 'howler';
+import { Player } from './entities/Player';
+import { Enemy } from './entities/Enemy';
+import { NPC } from './entities/NPC';
 
 export class MainScene extends Phaser.Scene {
-  private player?: Phaser.Types.Physics.Arcade.SpriteWithDynamicBody;
-  private cursors?: Phaser.Types.Input.Keyboard.CursorKeys;
-  private wasd?: any;
-  private spaceKey?: Phaser.Input.Keyboard.Key;
-  private eKey?: Phaser.Input.Keyboard.Key;
-  private npc?: Phaser.Types.Physics.Arcade.SpriteWithDynamicBody;
-  private facingDirection: string = 'down';
-  private isAttacking: boolean = false;
-  private enemies?: Phaser.Physics.Arcade.Group;
-  private playerHp: number = 100;
-  private isInvulnerable: boolean = false;
-
-  // --- NEW: THE BACKGROUND MUSIC ---
-  private bgMusic = new Howl({
-    src: ['https://labs.phaser.io/assets/audio/CatAstroPhi_shmup_normal.mp3'], // Epic 8-bit retro adventure track!
-    volume: 0.15, // Keep it quiet so we can hear sound effects
-    loop: true,   // Loop the song forever
-  });
-  private musicStarted: boolean = false;
-
-  // --- FIXED: ATTACK SOUND ---
-  private attackSound = new Howl({
-    src: ['https://labs.phaser.io/assets/audio/SoundEffects/key.wav'], // Swapped to a reliable metallic sound
-    volume: 0.4,
-  });
-
-  private hitSound = new Howl({
-    src: ['https://labs.phaser.io/assets/audio/SoundEffects/squit.wav'],
-    volume: 0.5,
-  });
+  private player!: Player;
+  private npcs!: NPC[];
+  public enemies!: Phaser.GameObjects.Group; // Public so the Player's sword can access it later!
 
   constructor() {
     super({ key: 'MainScene' });
@@ -46,15 +21,7 @@ export class MainScene extends Phaser.Scene {
   }
 
   create() {
-    // --- IMPORTANT: Stop the music if the player dies and the scene restarts! ---
-    this.bgMusic.stop();
-    this.musicStarted = false;
-
-    this.playerHp = 100;
-    this.isInvulnerable = false;
-    this.isAttacking = false;
-    useGameStore.getState().setHp(100);
-
+    // 1. Build the World
     const map = this.make.tilemap({ key: 'map' });
     const tileset = map.addTilesetImage('tuxmon-sample-32px-extruded', 'tiles');
     if (!tileset) return;
@@ -66,177 +33,60 @@ export class MainScene extends Phaser.Scene {
     worldLayer?.setCollisionByProperty({ collides: true });
     aboveLayer?.setDepth(10);
 
-    this.player = this.physics.add.sprite(130, 200, 'player_art');
+    // 2. Instantiate our Encapsulated Entities
+    this.player = new Player(this, 130, 200);
     
+    const elder = new NPC(this, 200, 200, 0x00aaff, 'ELDER');
+    const merchant = new NPC(this, 250, 130, 0x00ff00, 'MERCHANT');
+    this.npcs = [elder, merchant];
+
+    // We put enemies in a Group so we can easily check sword collisions against ALL of them at once
+    this.enemies = this.add.group({ classType: Enemy, runChildUpdate: true }); 
+    const firstEnemy = new Enemy(this, 400, 300, this.player);
+    this.enemies.add(firstEnemy);
+
+    // 3. Define the Physics Rules (Collisions)
+    if (worldLayer) {
+        this.physics.add.collider(this.player, worldLayer);
+        this.physics.add.collider(this.enemies, worldLayer);
+        this.physics.add.collider(this.npcs, worldLayer);
+    }
+
+    // --- THE EVENT-DRIVEN TRIGGER ZONES ---
+    // Instead of distance math, we tell the physics engine to just watch for overlaps!
+    this.npcs.forEach(npc => {
+        this.physics.add.collider(this.player, npc); // Physical bumping
+        this.physics.add.overlap(this.player, npc.triggerZone, () => npc.setPlayerInRange());
+    });
+
+    // We will wire up actual combat damage in our next steps. For now, just make them bump into each other.
+    this.physics.add.collider(this.player, this.enemies);
+
+    // 4. Setup Camera
     this.physics.world.setBounds(0, 0, map.widthInPixels, map.heightInPixels);
-    this.player.setCollideWorldBounds(true);
     this.cameras.main.setBounds(0, 0, map.widthInPixels, map.heightInPixels);
     this.cameras.main.startFollow(this.player, true, 0.08, 0.08);
 
-    this.npc = this.physics.add.sprite(200, 200, 'player_art');
-    this.npc.setTint(0x00aaff); 
-    this.npc.setImmovable(true);
-
-    (this as any).shopkeeper = this.physics.add.sprite(250, 130, 'player_art');
-    (this as any).shopkeeper.setTint(0x00ff00); 
-    (this as any).shopkeeper.setImmovable(true);
-
-    this.enemies = this.physics.add.group();
-    const firstEnemy = this.enemies.create(400, 300, 'enemy_art');
-    firstEnemy.setData('hp', 3); 
-    
-    if (worldLayer) {
-        this.physics.add.collider(this.player, worldLayer);
-        this.physics.add.collider(this.enemies, worldLayer); 
-        this.physics.add.collider(this.npc, worldLayer); 
-        this.physics.add.collider((this as any).shopkeeper, worldLayer);
-    }
-    
-    this.physics.add.collider(this.player, this.npc);
-    this.physics.add.collider(this.player, (this as any).shopkeeper);
-    this.physics.add.collider(this.player, this.enemies, this.handlePlayerHit, undefined, this);
-
+    // 5. Setup Animations
     this.anims.create({ key: 'idle', frames: [ { key: 'player_art', frame: 4 } ], frameRate: 10 });
     this.anims.create({ key: 'walk-left', frames: this.anims.generateFrameNumbers('player_art', { start: 0, end: 3 }), frameRate: 10, repeat: -1 });
     this.anims.create({ key: 'walk-right', frames: this.anims.generateFrameNumbers('player_art', { start: 5, end: 8 }), frameRate: 10, repeat: -1 });
-
-    if (this.input.keyboard) {
-      this.cursors = this.input.keyboard.createCursorKeys(); 
-      this.wasd = this.input.keyboard.addKeys({ up: Phaser.Input.Keyboard.KeyCodes.W, down: Phaser.Input.Keyboard.KeyCodes.S, left: Phaser.Input.Keyboard.KeyCodes.A, right: Phaser.Input.Keyboard.KeyCodes.D });
-      this.spaceKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
-      this.eKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.E);
-    }
   }
 
   update() {
-    if (!this.player || !this.cursors || !this.wasd || !this.spaceKey || !this.eKey || !this.enemies) return;
-
     const storeState = useGameStore.getState();
 
-    // --- NEW: START MUSIC ON FIRST INPUT ---
-    if (!this.musicStarted) {
-      if (
-        this.cursors.left.isDown || this.cursors.right.isDown || this.cursors.up.isDown || this.cursors.down.isDown ||
-        this.wasd.left.isDown || this.wasd.right.isDown || this.wasd.up.isDown || this.wasd.down.isDown ||
-        this.spaceKey.isDown || this.eKey.isDown
-      ) {
-        this.bgMusic.play();
-        this.musicStarted = true;
-      }
-    }
-
-    if (Phaser.Input.Keyboard.JustDown(this.eKey)) {
-        if (storeState.isShopOpen) return; 
-
-        if (storeState.isDialogueOpen) {
-            storeState.advanceDialogue();
-        } else {
-            const distShop = Phaser.Math.Distance.Between(this.player.x, this.player.y, (this as any).shopkeeper.x, (this as any).shopkeeper.y);
-            const distNpc = this.npc ? Phaser.Math.Distance.Between(this.player.x, this.player.y, this.npc.x, this.npc.y) : 999;
-
-            if (distShop < 60) storeState.openShop();
-            else if (distNpc < 60) {
-                storeState.openDialogue([
-                    "The ash falls heavy today, traveler...",
-                    "You seek the Echoes, don't you?",
-                    "Be careful outside the town walls. The creatures have grown bold."
-                ]);
-            }
-        }
-    }
-
-    if (storeState.isDialogueOpen || storeState.isShopOpen) {
+    // The Orchestrator's only real logic: If a UI menu is open, freeze the world.
+    if (storeState.gameState !== 'EXPLORING') {
         this.player.setVelocity(0);
         this.player.anims.play('idle', true);
-        return; 
+        return;
     }
 
-    this.enemies.getChildren().forEach((enemyObject) => {
-        const enemy = enemyObject as Phaser.Types.Physics.Arcade.SpriteWithDynamicBody;
-        this.physics.moveToObject(enemy, this.player!, 50);
-    });
-
-    if (Phaser.Input.Keyboard.JustDown(this.spaceKey) && !this.isAttacking) {
-      this.performAttack();
-    }
-
-    if (this.isAttacking) return; 
-
-    this.player.setVelocity(0);
-    const speed = 160;
-    let isMoving = false;
-
-    if (this.cursors.left.isDown || this.wasd.left.isDown) {
-      this.player.setVelocityX(-speed); this.player.anims.play('walk-left', true); this.facingDirection = 'left'; isMoving = true;
-    } else if (this.cursors.right.isDown || this.wasd.right.isDown) {
-      this.player.setVelocityX(speed); this.player.anims.play('walk-right', true); this.facingDirection = 'right'; isMoving = true;
-    }
-
-    if (this.cursors.up.isDown || this.wasd.up.isDown) {
-      this.player.setVelocityY(-speed); this.facingDirection = 'up'; isMoving = true;
-    } else if (this.cursors.down.isDown || this.wasd.down.isDown) {
-      this.player.setVelocityY(speed); this.facingDirection = 'down'; isMoving = true;
-    }
-
-    if (this.player.body.velocity.x !== 0 && this.player.body.velocity.y !== 0) {
-      this.player.body.velocity.normalize().scale(speed);
-    }
-
-    if (!isMoving) this.player.anims.play('idle', true);
-  }
-
-  private performAttack() {
-    if (!this.player || !this.enemies) return;
-    this.isAttacking = true;
-    this.player.setVelocity(0);
-    
-    this.attackSound.play(); // This will now play a metallic sound every time you swing!
-
-    let offsetX = 0; let offsetY = 0; const distance = 32;
-    if (this.facingDirection === 'left') offsetX = -distance;
-    else if (this.facingDirection === 'right') offsetX = distance;
-    else if (this.facingDirection === 'up') offsetY = -distance;
-    else if (this.facingDirection === 'down') offsetY = distance;
-    
-    const sword = this.add.rectangle(this.player.x + offsetX, this.player.y + offsetY, 32, 32, 0xffaa00);
-    this.physics.add.existing(sword);
-    this.physics.add.overlap(sword, this.enemies, this.handleEnemyHit, undefined, this);
-    
-    this.time.delayedCall(200, () => { sword.destroy(); this.isAttacking = false; });
-  }
-
-  private handlePlayerHit(playerObj: any, enemyObj: any) {
-    if (this.isInvulnerable || !this.player) return;
-    
-    this.hitSound.play();
-
-    this.playerHp -= 10;
-    useGameStore.getState().setHp(this.playerHp);
-    this.isInvulnerable = true;
-    this.player.setTint(0xff0000);
-    this.time.delayedCall(1000, () => {
-      this.player?.clearTint();
-      this.isInvulnerable = false;
-    });
-    if (this.playerHp <= 0) {
-      this.scene.restart();
-    }
-  }
-
-  private handleEnemyHit(swordObj: any, enemyObj: any) {
-    swordObj.body.enable = false;
-    
-    this.hitSound.play();
-
-    let currentHp = enemyObj.getData('hp');
-    currentHp -= 1;
-    enemyObj.setData('hp', currentHp);
-    enemyObj.setTint(0xff0000);
-    this.time.delayedCall(150, () => { if (enemyObj && enemyObj.active) enemyObj.clearTint(); });
-    
-    if (currentHp <= 0) {
-      enemyObj.destroy();
-      useGameStore.getState().addGold(15);
-    }
+    // --- DELEGATION ---
+    // The Scene does NO math. It simply tells the entities: "Do your thing."
+    this.player.update();
+    this.npcs.forEach(npc => npc.update());
+    // Note: Enemies update automatically because we passed `runChildUpdate: true` to their group!
   }
 }
